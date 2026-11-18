@@ -5,8 +5,10 @@ __pycache__/
 .venv/
 venv/
 env/
-uploads/
-outputs/
+uploads/*
+!uploads/.gitkeep
+outputs/*
+!outputs/.gitkeep
 *.mp4
 *.mp3
 *.wav
