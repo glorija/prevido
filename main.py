@@ -31,7 +31,6 @@ OUTPUT_DIR = Path("outputs")
 UPLOAD_DIR.mkdir(exist_ok=True)
 OUTPUT_DIR.mkdir(exist_ok=True)
 
-# Mapping our language codes to translator / ElevenLabs
 LANG_MAP = {
     "hr": "hr",
     "en": "en",
@@ -43,9 +42,8 @@ LANG_MAP = {
     "uk": "uk",
 }
 
-# Good multilingual voices from ElevenLabs (public voices)
-# We pick a clear, natural voice. Can be improved later with voice cloning.
-DEFAULT_VOICE_ID = "21m00Tcm4TlvDq8ikWAM"  # Rachel - clear multilingual-friendly
+# Clear, natural voice that works well multilingually
+DEFAULT_VOICE_ID = "21m00Tcm4TlvDq8ikWAM"  # Rachel
 
 def check_auth(request: Request):
     password = request.cookies.get("prevido_auth")
@@ -53,15 +51,13 @@ def check_auth(request: Request):
 
 
 def run_ffmpeg(cmd: list):
-    """Run ffmpeg command and raise if it fails."""
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
-        raise RuntimeError(f"FFmpeg error: {result.stderr[:500]}")
+        raise RuntimeError(f"FFmpeg greška: {result.stderr[:400]}")
     return result
 
 
 def extract_audio(video_path: Path, audio_path: Path):
-    """Extract audio from video as MP3."""
     run_ffmpeg([
         "ffmpeg", "-y", "-i", str(video_path),
         "-vn", "-acodec", "libmp3lame", "-ar", "44100", "-ac", "1",
@@ -70,7 +66,6 @@ def extract_audio(video_path: Path, audio_path: Path):
 
 
 def replace_audio(video_path: Path, new_audio_path: Path, output_path: Path):
-    """Replace audio track in video with new audio (keeps original video stream)."""
     run_ffmpeg([
         "ffmpeg", "-y",
         "-i", str(video_path),
@@ -84,107 +79,107 @@ def replace_audio(video_path: Path, new_audio_path: Path, output_path: Path):
 
 
 async def transcribe_audio(audio_path: Path) -> str:
-    """
-    Transcribe audio using ElevenLabs Speech-to-Text.
-    Falls back to a simple message if it fails.
-    """
     if not settings.elevenlabs_api_key:
-        raise RuntimeError("ELEVENLABS_API_KEY nije postavljen")
+        raise RuntimeError("ELEVENLABS_API_KEY nije postavljen u Railway Variables")
 
-    client = ElevenLabs(api_key=settings.elevenlabs_api_key)
+    # Prefer direct HTTP call for reliability
+    with open(audio_path, "rb") as f:
+        audio_data = f.read()
 
-    try:
-        with open(audio_path, "rb") as f:
-            # ElevenLabs speech-to-text
-            result = client.speech_to_text.convert(
-                model_id="scribe_v1",
-                file=f,
+    async with httpx.AsyncClient(timeout=180) as http:
+        resp = await http.post(
+            "https://api.elevenlabs.io/v1/speech-to-text",
+            headers={"xi-api-key": settings.elevenlabs_api_key},
+            files={"file": ("audio.mp3", audio_data, "audio/mpeg")},
+            data={
+                "model_id": "scribe_v3",
+            },
+        )
+
+        if resp.status_code != 200:
+            # try older model as fallback
+            resp2 = await http.post(
+                "https://api.elevenlabs.io/v1/speech-to-text",
+                headers={"xi-api-key": settings.elevenlabs_api_key},
+                files={"file": ("audio.mp3", audio_data, "audio/mpeg")},
+                data={"model_id": "scribe_v2"},
             )
-        # result can be object or dict depending on SDK version
-        if hasattr(result, "text"):
-            return result.text.strip()
-        if isinstance(result, dict) and "text" in result:
-            return result["text"].strip()
-        return str(result).strip()
-    except Exception as e:
-        # Fallback: try older / alternative endpoint style
-        try:
-            with open(audio_path, "rb") as f:
-                audio_data = f.read()
-            async with httpx.AsyncClient(timeout=120) as http:
-                resp = await http.post(
-                    "https://api.elevenlabs.io/v1/speech-to-text",
-                    headers={"xi-api-key": settings.elevenlabs_api_key},
-                    files={"file": ("audio.mp3", audio_data, "audio/mpeg")},
-                    data={"model_id": "scribe_v1"},
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    return data.get("text", "").strip()
-                raise RuntimeError(f"STT failed: {resp.status_code} {resp.text[:300]}")
-        except Exception as e2:
-            raise RuntimeError(f"Speech-to-text nije uspio: {e} | {e2}")
+            if resp2.status_code != 200:
+                raise RuntimeError(f"Speech-to-Text greška: {resp.status_code} - {resp.text[:300]}")
+            data = resp2.json()
+        else:
+            data = resp.json()
+
+    text = data.get("text") or data.get("transcript") or ""
+    text = text.strip()
+    if not text:
+        raise RuntimeError("Nije detektiran govor u videu (prazan transcript)")
+    return text
 
 
 def translate_text(text: str, target_lang: str) -> str:
-    """Translate text to target language using GoogleTranslator."""
     if not text.strip():
         return text
     target = LANG_MAP.get(target_lang, target_lang)
     try:
         translated = GoogleTranslator(source="auto", target=target).translate(text)
-        return translated or text
+        if not translated or translated.strip() == text.strip():
+            # still return it, but log-like
+            return translated or text
+        return translated
     except Exception as e:
         raise RuntimeError(f"Prijevod nije uspio: {e}")
 
 
-def text_to_speech(text: str, output_audio_path: Path, target_lang: str):
-    """Generate speech with ElevenLabs (good quality multilingual)."""
+def text_to_speech(text: str, output_audio_path: Path):
     if not settings.elevenlabs_api_key:
         raise RuntimeError("ELEVENLABS_API_KEY nije postavljen")
 
     client = ElevenLabs(api_key=settings.elevenlabs_api_key)
 
-    # Use a strong multilingual model
-    audio = client.text_to_speech.convert(
-        text=text,
-        voice_id=DEFAULT_VOICE_ID,
-        model_id="eleven_multilingual_v2",
-        output_format="mp3_44100_128",
-    )
+    # Try best quality multilingual models in order
+    models_to_try = ["eleven_multilingual_v2", "eleven_v3", "eleven_turbo_v2_5"]
 
-    with open(output_audio_path, "wb") as f:
-        for chunk in audio:
-            if chunk:
-                f.write(chunk)
+    last_error = None
+    for model_id in models_to_try:
+        try:
+            audio = client.text_to_speech.convert(
+                text=text,
+                voice_id=DEFAULT_VOICE_ID,
+                model_id=model_id,
+                output_format="mp3_44100_128",
+            )
+            with open(output_audio_path, "wb") as f:
+                for chunk in audio:
+                    if chunk:
+                        f.write(chunk)
+            return  # success
+        except Exception as e:
+            last_error = e
+            continue
+
+    raise RuntimeError(f"Text-to-Speech nije uspio: {last_error}")
 
 
-async def process_video(input_path: Path, output_path: Path, target_lang: str):
-    """Full pipeline: extract → transcribe → translate → TTS → replace audio."""
+async def process_video(input_path: Path, output_path: Path, target_lang: str) -> str:
+    """Returns a short success note with detected languages / lengths."""
     job_id = input_path.stem
     temp_audio = UPLOAD_DIR / f"{job_id}_orig.mp3"
     temp_tts = UPLOAD_DIR / f"{job_id}_tts.mp3"
 
     try:
-        # 1. Extract audio
         extract_audio(input_path, temp_audio)
 
-        # 2. Transcribe
         original_text = await transcribe_audio(temp_audio)
-        if not original_text:
-            raise RuntimeError("Nije detektiran govor u videu")
-
-        # 3. Translate
         translated_text = translate_text(original_text, target_lang)
 
-        # 4. Text to Speech
-        text_to_speech(translated_text, temp_tts, target_lang)
-
-        # 5. Replace audio in video
+        text_to_speech(translated_text, temp_tts)
         replace_audio(input_path, temp_tts, output_path)
 
+        preview = translated_text[:120] + ("..." if len(translated_text) > 120 else "")
+        return f"Prevedeno na {target_lang}. Pregled: {preview}"
+
     finally:
-        # Cleanup temp files
         for p in [temp_audio, temp_tts]:
             if p.exists():
                 p.unlink(missing_ok=True)
@@ -256,22 +251,22 @@ async def upload_video(
         f.write(content)
 
     try:
-        await process_video(input_path, output_path, target_lang)
-        message = "Video je uspješno preveden!"
-        status = "completed"
+        note = await process_video(input_path, output_path, target_lang)
+        return {
+            "job_id": job_id,
+            "status": "completed",
+            "message": f"Video je uspješno preveden! {note}",
+            "download_url": f"/download/{job_id}"
+        }
     except Exception as e:
-        # If processing fails, still allow download of original as fallback? 
-        # Better to report error.
-        shutil.copy(input_path, output_path)  # fallback
-        message = f"Obrada nije uspjela: {str(e)[:200]}. Skinut je originalni video."
-        status = "error"
-
-    return {
-        "job_id": job_id,
-        "status": status,
-        "message": message,
-        "download_url": f"/download/{job_id}"
-    }
+        # Do NOT silently fall back to original – show the real error
+        error_msg = str(e)[:300]
+        return {
+            "job_id": job_id,
+            "status": "error",
+            "message": f"Obrada nije uspjela: {error_msg}",
+            "download_url": None
+        }
 
 
 @app.get("/download/{job_id}")
@@ -295,5 +290,6 @@ async def health():
     return {
         "status": "ok",
         "app": "Prevido",
+        "version": "1.1",
         "elevenlabs_configured": bool(settings.elevenlabs_api_key)
     }
