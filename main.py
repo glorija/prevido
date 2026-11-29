@@ -121,14 +121,46 @@ def translate_text(text: str, target_lang: str) -> str:
     if not text.strip():
         return text
     target = LANG_MAP.get(target_lang, target_lang)
+
+    # Try multiple translators for better reliability on cloud IPs
+    errors = []
+
+    # 1) Google
     try:
         translated = GoogleTranslator(source="auto", target=target).translate(text)
-        if not translated or translated.strip() == text.strip():
-            # still return it, but log-like
-            return translated or text
-        return translated
+        if translated and translated.strip() and translated.strip() != text.strip():
+            return translated
     except Exception as e:
-        raise RuntimeError(f"Prijevod nije uspio: {e}")
+        errors.append(f"Google: {e}")
+
+    # 2) MyMemory
+    try:
+        from deep_translator import MyMemoryTranslator
+        translated = MyMemoryTranslator(source="auto", target=target).translate(text)
+        if translated and translated.strip():
+            return translated
+    except Exception as e:
+        errors.append(f"MyMemory: {e}")
+
+    # 3) LibreTranslate public instance
+    try:
+        import httpx
+        resp = httpx.post(
+            "https://libretranslate.com/translate",
+            json={"q": text, "source": "auto", "target": target, "format": "text"},
+            timeout=30,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            translated = data.get("translatedText", "")
+            if translated and translated.strip():
+                return translated
+        else:
+            errors.append(f"LibreTranslate: {resp.status_code}")
+    except Exception as e:
+        errors.append(f"LibreTranslate: {e}")
+
+    raise RuntimeError("Prijevod nije uspio. " + " | ".join(errors)[:250])
 
 
 def text_to_speech(text: str, output_audio_path: Path):
