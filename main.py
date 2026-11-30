@@ -117,47 +117,93 @@ async def transcribe_audio(audio_path: Path) -> str:
     return text
 
 
+
 def translate_text(text: str, target_lang: str) -> str:
+    """Translate text with multiple fallbacks. Optimized for Railway."""
     if not text.strip():
         return text
+
     target = LANG_MAP.get(target_lang, target_lang)
     errors = []
 
-    # 1) Google
+    # --- 1) Unofficial Google Translate endpoint (often works when official is blocked) ---
     try:
-        translated = GoogleTranslator(source="auto", target=target).translate(text[:4500])
+        import urllib.parse
+        # Split long text into chunks to avoid limits
+        chunks = [text[i:i+900] for i in range(0, len(text), 900)]
+        translated_chunks = []
+        for chunk in chunks:
+            url = "https://translate.googleapis.com/translate_a/single"
+            params = {
+                "client": "gtx",
+                "sl": "auto",
+                "tl": target,
+                "dt": "t",
+                "q": chunk,
+            }
+            resp = httpx.get(url, params=params, timeout=30)
+            if resp.status_code == 200:
+                data = resp.json()
+                # data[0] is list of [translated, original, ...]
+                part = "".join([item[0] for item in data[0] if item and item[0]])
+                translated_chunks.append(part)
+            else:
+                raise RuntimeError(f"status {resp.status_code}")
+        result = "".join(translated_chunks).strip()
+        if result:
+            return result
+    except Exception as e:
+        errors.append(f"GTx:{type(e).__name__}:{str(e)[:60]}")
+
+    # --- 2) deep-translator Google ---
+    try:
+        translated = GoogleTranslator(source="auto", target=target).translate(text[:4000])
         if translated and str(translated).strip():
             return str(translated).strip()
     except Exception as e:
-        errors.append(f"Google:{type(e).__name__}:{str(e)[:80]}")
+        errors.append(f"Google:{type(e).__name__}:{str(e)[:60]}")
 
-    # 2) MyMemory
+    # --- 3) MyMemory (try with full locale for some languages) ---
     try:
         from deep_translator import MyMemoryTranslator
-        translated = MyMemoryTranslator(source="english", target=target).translate(text[:500])
+        mm_target = {
+            "hr": "hr-HR",
+            "en": "en-GB",
+            "de": "de-DE",
+            "fr": "fr-FR",
+            "es": "es-ES",
+            "it": "it-IT",
+            "ru": "ru-RU",
+            "uk": "uk-UA",
+        }.get(target, target)
+        translated = MyMemoryTranslator(source="en-GB", target=mm_target).translate(text[:500])
         if translated and str(translated).strip():
             return str(translated).strip()
     except Exception as e:
-        errors.append(f"MyMemory:{type(e).__name__}:{str(e)[:80]}")
+        errors.append(f"MyMemory:{type(e).__name__}:{str(e)[:60]}")
 
-    # 3) LibreTranslate
-    try:
-        resp = httpx.post(
-            "https://libretranslate.com/translate",
-            json={"q": text[:3000], "source": "en", "target": target, "format": "text"},
-            timeout=45,
-        )
-        if resp.status_code == 200:
-            translated = resp.json().get("translatedText", "")
-            if translated and str(translated).strip():
-                return str(translated).strip()
-        else:
-            errors.append(f"Libre:{resp.status_code}")
-    except Exception as e:
-        errors.append(f"Libre:{type(e).__name__}:{str(e)[:80]}")
+    # --- 4) LibreTranslate alternative public instances ---
+    for lt_url in [
+        "https://libretranslate.com/translate",
+        "https://translate.argosopentech.com/translate",
+    ]:
+        try:
+            resp = httpx.post(
+                lt_url,
+                json={"q": text[:2500], "source": "en", "target": target, "format": "text"},
+                timeout=40,
+                headers={"Content-Type": "application/json"},
+            )
+            if resp.status_code == 200:
+                translated = resp.json().get("translatedText", "")
+                if translated and str(translated).strip():
+                    return str(translated).strip()
+            else:
+                errors.append(f"LT:{resp.status_code}")
+        except Exception as e:
+            errors.append(f"LT:{type(e).__name__}:{str(e)[:40]}")
 
-    # 4) Last resort - return original with marker so we see it
-    raise RuntimeError("TRANSLATE_FAIL v1.2 | " + " || ".join(errors)[:280])
+    raise RuntimeError("TRANSLATE_FAIL v1.3 | " + " || ".join(errors)[:300])
 
 
 def text_to_speech(text: str, output_audio_path: Path):
@@ -319,6 +365,6 @@ async def health():
     return {
         "status": "ok",
         "app": "Prevido",
-        "version": "1.2",
+        "version": "1.3",
         "elevenlabs_configured": bool(settings.elevenlabs_api_key)
     }
