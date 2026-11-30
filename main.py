@@ -121,46 +121,43 @@ def translate_text(text: str, target_lang: str) -> str:
     if not text.strip():
         return text
     target = LANG_MAP.get(target_lang, target_lang)
-
-    # Try multiple translators for better reliability on cloud IPs
     errors = []
 
     # 1) Google
     try:
-        translated = GoogleTranslator(source="auto", target=target).translate(text)
-        if translated and translated.strip() and translated.strip() != text.strip():
-            return translated
+        translated = GoogleTranslator(source="auto", target=target).translate(text[:4500])
+        if translated and str(translated).strip():
+            return str(translated).strip()
     except Exception as e:
-        errors.append(f"Google: {e}")
+        errors.append(f"Google:{type(e).__name__}:{str(e)[:80]}")
 
     # 2) MyMemory
     try:
         from deep_translator import MyMemoryTranslator
-        translated = MyMemoryTranslator(source="auto", target=target).translate(text)
-        if translated and translated.strip():
-            return translated
+        translated = MyMemoryTranslator(source="english", target=target).translate(text[:500])
+        if translated and str(translated).strip():
+            return str(translated).strip()
     except Exception as e:
-        errors.append(f"MyMemory: {e}")
+        errors.append(f"MyMemory:{type(e).__name__}:{str(e)[:80]}")
 
-    # 3) LibreTranslate public instance
+    # 3) LibreTranslate
     try:
-        import httpx
         resp = httpx.post(
             "https://libretranslate.com/translate",
-            json={"q": text, "source": "auto", "target": target, "format": "text"},
-            timeout=30,
+            json={"q": text[:3000], "source": "en", "target": target, "format": "text"},
+            timeout=45,
         )
         if resp.status_code == 200:
-            data = resp.json()
-            translated = data.get("translatedText", "")
-            if translated and translated.strip():
-                return translated
+            translated = resp.json().get("translatedText", "")
+            if translated and str(translated).strip():
+                return str(translated).strip()
         else:
-            errors.append(f"LibreTranslate: {resp.status_code}")
+            errors.append(f"Libre:{resp.status_code}")
     except Exception as e:
-        errors.append(f"LibreTranslate: {e}")
+        errors.append(f"Libre:{type(e).__name__}:{str(e)[:80]}")
 
-    raise RuntimeError("Prijevod nije uspio. " + " | ".join(errors)[:250])
+    # 4) Last resort - return original with marker so we see it
+    raise RuntimeError("TRANSLATE_FAIL v1.2 | " + " || ".join(errors)[:280])
 
 
 def text_to_speech(text: str, output_audio_path: Path):
@@ -322,6 +319,6 @@ async def health():
     return {
         "status": "ok",
         "app": "Prevido",
-        "version": "1.1",
+        "version": "1.2",
         "elevenlabs_configured": bool(settings.elevenlabs_api_key)
     }
