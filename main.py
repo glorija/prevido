@@ -17,6 +17,7 @@ load_dotenv()
 
 class Settings(BaseSettings):
     elevenlabs_api_key: str = os.getenv("ELEVENLABS_API_KEY", "")
+    deepl_api_key: str = os.getenv("DEEPL_API_KEY", "")
     app_password: str = os.getenv("APP_PASSWORD", "prevido2026")
     max_file_size_mb: int = 200
 
@@ -118,33 +119,72 @@ async def transcribe_audio(audio_path: Path) -> str:
 
 
 
+
 def translate_text(text: str, target_lang: str) -> str:
-    """Translate text with multiple fallbacks. Optimized for Railway."""
+    """Translate using DeepL (preferred) with fallbacks."""
     if not text.strip():
         return text
 
-    target = LANG_MAP.get(target_lang, target_lang)
-    errors = []
+    # DeepL language codes (uppercase)
+    deepl_lang_map = {
+        "hr": "HR",
+        "en": "EN",
+        "de": "DE",
+        "fr": "FR",
+        "es": "ES",
+        "it": "IT",
+        "ru": "RU",
+        "uk": "UK",
+    }
+    target = deepl_lang_map.get(target_lang, target_lang.upper())
 
-    # --- 1) Unofficial Google Translate endpoint (often works when official is blocked) ---
+    # 1) DeepL Free / Pro
+    if settings.deepl_api_key:
+        try:
+            # Free keys end with :fx → use api-free.deepl.com
+            base = "https://api-free.deepl.com" if settings.deepl_api_key.endswith(":fx") else "https://api.deepl.com"
+            # Split into chunks (DeepL limit ~50k chars, we stay safe)
+            chunks = [text[i:i+4000] for i in range(0, len(text), 4000)]
+            translated_parts = []
+            for chunk in chunks:
+                resp = httpx.post(
+                    f"{base}/v2/translate",
+                    headers={
+                        "Authorization": f"DeepL-Auth-Key {settings.deepl_api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "text": [chunk],
+                        "target_lang": target,
+                        "source_lang": "EN",  # we know STT is usually English for now
+                    },
+                    timeout=60,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    part = data["translations"][0]["text"]
+                    translated_parts.append(part)
+                else:
+                    raise RuntimeError(f"DeepL {resp.status_code}: {resp.text[:200]}")
+            result = "".join(translated_parts).strip()
+            if result:
+                return result
+        except Exception as e:
+            # Fall through to other methods
+            pass
+
+    # 2) Fallback: unofficial Google
     try:
-        import urllib.parse
-        # Split long text into chunks to avoid limits
         chunks = [text[i:i+900] for i in range(0, len(text), 900)]
         translated_chunks = []
         for chunk in chunks:
-            url = "https://translate.googleapis.com/translate_a/single"
-            params = {
-                "client": "gtx",
-                "sl": "auto",
-                "tl": target,
-                "dt": "t",
-                "q": chunk,
-            }
-            resp = httpx.get(url, params=params, timeout=30)
+            resp = httpx.get(
+                "https://translate.googleapis.com/translate_a/single",
+                params={"client": "gtx", "sl": "auto", "tl": target_lang, "dt": "t", "q": chunk},
+                timeout=30,
+            )
             if resp.status_code == 200:
                 data = resp.json()
-                # data[0] is list of [translated, original, ...]
                 part = "".join([item[0] for item in data[0] if item and item[0]])
                 translated_chunks.append(part)
             else:
@@ -152,58 +192,18 @@ def translate_text(text: str, target_lang: str) -> str:
         result = "".join(translated_chunks).strip()
         if result:
             return result
-    except Exception as e:
-        errors.append(f"GTx:{type(e).__name__}:{str(e)[:60]}")
+    except Exception:
+        pass
 
-    # --- 2) deep-translator Google ---
+    # 3) Last fallback
     try:
-        translated = GoogleTranslator(source="auto", target=target).translate(text[:4000])
+        translated = GoogleTranslator(source="auto", target=target_lang).translate(text[:4000])
         if translated and str(translated).strip():
             return str(translated).strip()
-    except Exception as e:
-        errors.append(f"Google:{type(e).__name__}:{str(e)[:60]}")
+    except Exception:
+        pass
 
-    # --- 3) MyMemory (try with full locale for some languages) ---
-    try:
-        from deep_translator import MyMemoryTranslator
-        mm_target = {
-            "hr": "hr-HR",
-            "en": "en-GB",
-            "de": "de-DE",
-            "fr": "fr-FR",
-            "es": "es-ES",
-            "it": "it-IT",
-            "ru": "ru-RU",
-            "uk": "uk-UA",
-        }.get(target, target)
-        translated = MyMemoryTranslator(source="en-GB", target=mm_target).translate(text[:500])
-        if translated and str(translated).strip():
-            return str(translated).strip()
-    except Exception as e:
-        errors.append(f"MyMemory:{type(e).__name__}:{str(e)[:60]}")
-
-    # --- 4) LibreTranslate alternative public instances ---
-    for lt_url in [
-        "https://libretranslate.com/translate",
-        "https://translate.argosopentech.com/translate",
-    ]:
-        try:
-            resp = httpx.post(
-                lt_url,
-                json={"q": text[:2500], "source": "en", "target": target, "format": "text"},
-                timeout=40,
-                headers={"Content-Type": "application/json"},
-            )
-            if resp.status_code == 200:
-                translated = resp.json().get("translatedText", "")
-                if translated and str(translated).strip():
-                    return str(translated).strip()
-            else:
-                errors.append(f"LT:{resp.status_code}")
-        except Exception as e:
-            errors.append(f"LT:{type(e).__name__}:{str(e)[:40]}")
-
-    raise RuntimeError("TRANSLATE_FAIL v1.3 | " + " || ".join(errors)[:300])
+    raise RuntimeError("TRANSLATE_FAIL v1.4 – DeepL i fallbackovi nisu uspjeli. Provjeri DEEPL_API_KEY.")
 
 
 def text_to_speech(text: str, output_audio_path: Path):
@@ -365,6 +365,7 @@ async def health():
     return {
         "status": "ok",
         "app": "Prevido",
-        "version": "1.3",
-        "elevenlabs_configured": bool(settings.elevenlabs_api_key)
+        "version": "1.4",
+        "elevenlabs_configured": bool(settings.elevenlabs_api_key),
+        "deepl_configured": bool(settings.deepl_api_key)
     }
